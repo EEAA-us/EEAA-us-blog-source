@@ -1,5 +1,6 @@
 """Owner workflows against a fresh in-memory database; never use the blog database."""
 import unittest
+from unittest.mock import patch
 from datetime import datetime
 
 from fastapi import FastAPI
@@ -51,6 +52,36 @@ class ContentManagementTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/categories").json()[0]["post_count"], 0)
         self.assertEqual(self.client.delete(f"/api/posts/{post['id']}").status_code, 200)
         self.assertEqual(self.client.get(f"/api/posts/detail/{post['id']}").status_code, 404)
+
+    def test_post_counts_follow_content_unless_explicit(self):
+        post = self.create("/api/posts", {"title": "test", "slug": "test", "content": "旧"})
+        path = f"/api/posts/{post['id']}"
+        for changes, expected in [
+            ({"content": "字🌸" * 370}, (740, 2)),
+            ({"content": "新", "word_count": 35, "reading_time": 8}, (35, 8)),
+            ({"title": "改标题"}, (35, 8)),
+            ({"content": ""}, (0, 0)),
+        ]:
+            response = self.client.put(path, json=changes)
+            self.assertEqual(response.status_code, 200, response.text)
+            detail = self.client.get(f"/api/posts/detail/{post['id']}").json()
+            self.assertEqual((detail["word_count"], detail["reading_time"]), expected)
+
+    def test_category_unique_conflict_during_flush_rolls_back(self):
+        self.create("/api/categories", {"name": "已有", "slug": "taken"})
+
+        # Hide the committed winner only for the preflight SELECT. The database
+        # still enforces uniqueness during flush and the next query sees it.
+        execute = self.session.exec
+        def skip_preflight(*args, **kwargs):
+            query.side_effect = execute
+            return query.return_value
+
+        with patch.object(self.session, "exec", side_effect=skip_preflight) as query:
+            query.return_value.first.return_value = None
+            response = self.client.post("/api/categories", json={"name": "新", "slug": "taken"})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.create("/api/categories", {"name": "正常", "slug": "normal"})
 
     def test_unknown_category_and_tag_return_no_articles(self):
         self.create("/api/posts", {"title": "first", "slug": "first"})

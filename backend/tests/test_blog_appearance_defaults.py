@@ -191,8 +191,12 @@ class BlogAppearanceDefaultsTests(unittest.TestCase):
             with patch.object(exporter, "BACKEND", temp / "backend"), patch.object(exporter, "ROOT", temp), patch.object(
                 exporter, "configured_database", return_value="sqlite:///" + database.as_posix()
             ):
-                with self.assertRaisesRegex(ValueError, "Invalid blogAppearanceDefaults"):
-                    exporter.export(temp / "publication")
+                with patch.object(exporter, "rows", wraps=exporter.rows) as read_rows:
+                    with self.assertRaisesRegex(ValueError, "Invalid blogAppearanceDefaults"):
+                        exporter.export(temp / "publication")
+                snapshot = read_rows.call_args.args[0]
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    snapshot.execute("SELECT 1")
 
 
 if __name__ == "__main__":

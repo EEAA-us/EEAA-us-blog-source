@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from "vue";
+import { ref, onMounted, shallowRef } from "vue";
 import { useRouter, useRoute } from "vue-router";
+import { usePostDraft } from "./usePostDraft";
 import { message } from "@/utils/message";
 import { getPostById, createPost, updatePost } from "@/api/post";
 import { uploadImage } from "@/api/album";
@@ -10,19 +11,22 @@ import type { CategoryItem } from "@/api/category";
 import type { TagItem } from "@/api/tag";
 import Vditor from "@/views/markdown/components/Vditor.vue";
 import type VditorInstance from "vditor";
+import { isAxiosError } from "axios";
 
 defineOptions({ name: "PostEdit" });
 
 const router = useRouter();
 const route = useRoute();
-const loading = ref(false);
+const loading = ref(true);
 const saving = ref(false);
 const loadError = ref("");
 
-const postId = computed(() => {
-  const id = route.params.id;
-  return id ? Number(id) : 0;
-});
+let postId = Number(route.params.id || 0);
+const previous = router.options.history.state.back;
+const listPath =
+  typeof previous === "string" && previous.split("?")[0] === "/post/index"
+    ? previous
+    : "/post/index";
 
 const form = ref({
   title: "",
@@ -44,11 +48,43 @@ const tagInputVisible = ref(false);
 const tagInputValue = ref("");
 const coverUploading = ref(false);
 const contentUploading = ref(false);
-let contentEditor: VditorInstance | null = null;
+const contentEditor = shallowRef<VditorInstance | null>(null);
 const coverInputRef = ref<HTMLInputElement>();
 
+// Vditor defers its input event. Read the actual editor for saves and navigation.
+let initialMarkdown = "";
+let savedMarkdown = "";
+function snapshot() {
+  const markdown = contentEditor.value?.getValue() ?? form.value.content;
+  return {
+    ...form.value,
+    tags: [...form.value.tags],
+    // Keep the stored bytes when Vditor only normalized whitespace on load.
+    content:
+      markdown === initialMarkdown
+        ? savedMarkdown
+        : markdown === "\n"
+          ? ""
+          : markdown
+  };
+}
+
+const draft = usePostDraft(
+  postId,
+  snapshot,
+  () => saving.value || coverUploading.value || contentUploading.value
+);
+
+function restoreDraft() {
+  const restored = draft.take();
+  if (restored) form.value = restored;
+}
+
 function handleEditorReady(instance: VditorInstance) {
-  contentEditor = instance;
+  contentEditor.value = instance;
+  savedMarkdown = form.value.content;
+  initialMarkdown = instance.getValue();
+  draft.begin(snapshot());
 }
 
 async function uploadContentImages(files: File[]) {
@@ -63,7 +99,7 @@ async function uploadContentImages(files: File[]) {
       const imageUrl = encodeURI(result.url)
         .replace(/\(/g, "%28")
         .replace(/\)/g, "%29");
-      contentEditor?.insertValue(`![${caption}](${imageUrl})\n`);
+      contentEditor.value?.insertValue(`![${caption}](${imageUrl})\n`);
     }
     return null;
   } catch {
@@ -122,8 +158,39 @@ async function handleCoverUpload(event: Event) {
   }
 }
 
+function postPayload(current: ReturnType<typeof snapshot>) {
+  const payload: Parameters<typeof createPost>[0] = { ...current };
+  const original = draft.original();
+  // Let the API recompute automatic counts, preserving explicit overrides.
+  if (
+    original &&
+    (current.content !== original.content ||
+      (current.content && (!current.word_count || !current.reading_time)))
+  ) {
+    const oldLength = Array.from(original.content).length;
+    if (
+      !current.word_count ||
+      (current.word_count === original.word_count &&
+        original.word_count === oldLength)
+    ) {
+      delete payload.word_count;
+    }
+    if (
+      !current.reading_time ||
+      (current.reading_time === original.reading_time &&
+        original.reading_time ===
+          Math.max(1, Math.floor(original.word_count / 300)))
+    ) {
+      delete payload.reading_time;
+    }
+  }
+  return payload;
+}
+
 async function handleSave() {
   if (
+    !contentEditor.value ||
+    draft.pending.value ||
     loading.value ||
     saving.value ||
     coverUploading.value ||
@@ -137,23 +204,41 @@ async function handleSave() {
   }
   saving.value = true;
   try {
-    if (postId.value) {
-      await updatePost(postId.value, form.value);
-      message("更新成功", { type: "success" });
+    const current = snapshot();
+    const payload = postPayload(current);
+    const editing = !!postId;
+    if (editing) {
+      await updatePost(postId, payload);
     } else {
-      await createPost(form.value);
-      message("创建成功", { type: "success" });
+      const created = await createPost(payload);
+      postId = created.id;
     }
-    router.push("/post/index");
-  } catch (e: any) {
-    message(e?.message ?? "保存失败", { type: "error" });
+    if (JSON.stringify(snapshot()) !== JSON.stringify(current)) {
+      message("保存期间内容有变化，请再次保存", { type: "warning" });
+      return;
+    }
+    message(editing ? "更新成功" : "创建成功", { type: "success" });
+    draft.saved();
+    await router.push(listPath);
+  } catch (error) {
+    if (isAxiosError(error) && error.response?.status === 401) return;
+    const uncertain = isAxiosError(error) && !error.response;
+    const reason = uncertain
+      ? "网络未返回保存结果，内容仍在编辑器中。请先核对文章列表再重试。"
+      : error instanceof Error
+        ? error.message
+        : "保存失败";
+    if (draft.checkpoint() === false) {
+      message(reason + " 本标签页暂存失败，请先复制正文。", { type: "error" });
+    } else {
+      message(reason, { type: "error" });
+    }
   } finally {
     saving.value = false;
   }
 }
 
 onMounted(async () => {
-  loading.value = true;
   const [cats, tags] = await Promise.all([
     getCategories().catch(() => {
       loadError.value =
@@ -168,15 +253,14 @@ onMounted(async () => {
   categoryList.value = cats;
   tagList.value = tags;
 
-  if (postId.value) {
-    loading.value = true;
+  if (postId) {
     try {
-      const detail = await getPostById(postId.value);
+      const detail = await getPostById(postId);
       form.value = {
         title: detail.title,
         slug: detail.slug,
         description: detail.description,
-        content: detail.content,
+        content: detail.content ?? "",
         cover: detail.cover,
         category_id: null,
         tags: detail.tags || [],
@@ -186,12 +270,14 @@ onMounted(async () => {
         word_count: detail.word_count ?? 0
       };
       const cat = categoryList.value.find(c => c.name === detail.category);
-      if (cat) form.value.category_id = cat.id;
+      if (detail.category && !cat) {
+        loadError.value = "文章分类已变化，请刷新后再编辑";
+      } else {
+        form.value.category_id = cat?.id ?? null;
+      }
     } catch (error: any) {
       loadError.value =
         error?.message || "文章加载失败，请刷新页面重试；已暂停保存";
-    } finally {
-      loading.value = false;
     }
   }
   loading.value = false;
@@ -207,19 +293,34 @@ onMounted(async () => {
       :closable="false"
       class="mb-4"
     />
+    <el-alert
+      v-if="draft.pending.value"
+      type="warning"
+      :closable="false"
+      class="mb-4"
+      title="此标签页有未保存的草稿。恢复只会填入编辑器，请核对后再保存。"
+    >
+      <el-button type="primary" @click="restoreDraft">恢复草稿</el-button>
+      <el-button @click="draft.discard">放弃草稿</el-button>
+    </el-alert>
     <el-card shadow="never">
       <template #header>
-        <div class="flex justify-between items-center">
+        <div class="flex-bc">
           <span class="font-medium">
             {{ postId ? "编辑文章" : "写文章" }}
           </span>
           <div class="flex gap-2">
-            <el-button @click="router.push('/post/index')">返回</el-button>
+            <el-button @click="router.push(listPath)">返回</el-button>
             <el-button
               type="primary"
               :loading="saving"
               :disabled="
-                loading || !!loadError || coverUploading || contentUploading
+                !contentEditor ||
+                !!draft.pending.value ||
+                loading ||
+                !!loadError ||
+                coverUploading ||
+                contentUploading
               "
               @click="handleSave"
             >
@@ -230,6 +331,7 @@ onMounted(async () => {
       </template>
 
       <el-form
+        :inert="!contentEditor || saving || !!draft.pending.value"
         :model="form"
         :rules="rules"
         label-width="100px"
@@ -377,6 +479,7 @@ onMounted(async () => {
         <el-form-item label="正文">
           <div class="w-full">
             <Vditor
+              v-if="!loading && !loadError"
               v-model="form.content"
               :options="{
                 height: 500,

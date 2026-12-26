@@ -8,7 +8,14 @@ export default function VisitorTracker() {
   const pathname = usePathname();
   const lastVisit = useRef<{ pathname: string; eventId: string } | null>(null);
   useEffect(() => {
-    const { browserId, sessionId } = getCloudStatsIdentity();
+    if (!crypto.randomUUID) return;
+    let identity;
+    try {
+      identity = getCloudStatsIdentity();
+    } catch {
+      // Storage may be blocked. Skip this visit instead of counting a new visitor.
+      return;
+    }
     const visit = lastVisit.current?.pathname === pathname
       ? lastVisit.current
       : { pathname, eventId: crypto.randomUUID() };
@@ -16,7 +23,7 @@ export default function VisitorTracker() {
     fetch("/api/visitors/record", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ eventId: visit.eventId, path: pathname, browserId, sessionId }),
+      body: JSON.stringify({ eventId: visit.eventId, path: pathname, ...identity }),
     }).catch(() => {});
 
     // 获取地理位置，供看板娘欢迎语使用

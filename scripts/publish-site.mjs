@@ -4,7 +4,7 @@ import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { prepareGitPublication, parseGitRepository } from "./git-publish.mjs";
-import { checkGitProject, createGitPreview, promoteGitPreview } from "./vercel-publish.mjs";
+import { checkGitProject, confirmProduction, createGitPreview, promoteGitPreview } from "./vercel-publish.mjs";
 
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const allowedDirectories = ["app", "components", "data", "lib", "types", "public"];
@@ -77,16 +77,21 @@ export async function fetchPreview(url, path) {
   });
 }
 
-export async function checkPreview(url, posts) {
+export async function checkPreview(url, posts, expectedIndex) {
   for (const path of ["/", "/posts", "/projects", "/photowall", "/content/index.json", ...posts.slice(0, 2).map(post => `/posts/${encodeURIComponent(post.slug)}`)]) {
     const result = await fetchPreview(url, path);
     if (!result.ok) throw new Error(`预览检查失败 ${path}: ${result.status}，未切换正式站`);
-    await result.body?.cancel();
+    if (path === "/content/index.json" && expectedIndex !== undefined) {
+      if (await result.text() !== expectedIndex) throw new Error("预览内容与本次导出不一致，未同步统计或切换正式站");
+    } else {
+      await result.body?.cancel();
+    }
   }
 }
 
 export async function publishSite({ prepareOnly = false, destination, progress = () => {}, verifyPreview = async () => {} } = {}) {
   const stage = destination || join(root, ".publish/jobs", randomUUID());
+  let project;
   if (!prepareOnly) {
     for (const key of ["VERCEL_TOKEN", "VERCEL_PROJECT_ID", "VERCEL_ORG_ID", "VERCEL_AUTOMATION_BYPASS_SECRET", "BLOG_PUBLISH_GIT_URL", "GITHUB_TOKEN", "NEXT_PUBLIC_SITE_URL", "BLOG_STATS_URL", "BLOG_STATS_ADMIN_TOKEN", "BLOG_STATS_SERVICE_TOKEN"]) {
       if (!process.env[key]) throw new Error(`尚未配置 ${key}，没有上线或改动云端数据`);
@@ -95,23 +100,25 @@ export async function publishSite({ prepareOnly = false, destination, progress =
       const configured = new URL(process.env[key]);
       if (/[\r\n]/.test(process.env[key]) || configured.protocol !== "https:" || configured.username || configured.password || configured.search || configured.hash) throw new Error(`${key}必须是HTTPS地址`);
     }
+    project = await checkGitProject(parseGitRepository(process.env.BLOG_PUBLISH_GIT_URL));
   }
   progress("exporting", "导出公开内容并准备独立发布目录");
   await stageSite(stage);
-  const index = JSON.parse(await readFile(join(stage, "public/content/index.json"), "utf8"));
+  const snapshot = await readFile(join(stage, "public/content/index.json"), "utf8");
+  const index = JSON.parse(snapshot);
   if (index.schemaVersion !== 1 || !Array.isArray(index.posts)) throw new Error("公开内容快照格式不正确");
   progress("building", "安装生产构建依赖并验证网页");
   await npm(["ci", "--no-audit", "--no-fund"], stage);
   await npm(["run", "build"], stage, { NEXT_PUBLIC_CONTENT_MODE: "published" });
   if (prepareOnly) return { prepared: true, published: false, posts: index.posts.length, stage };
-  const project = await checkGitProject(parseGitRepository(process.env.BLOG_PUBLISH_GIT_URL));
   progress("previewing", "推送独立私有部署分支并生成预览");
   const git = await prepareGitPublication(stage, { authorName: project.authorName, authorEmail: project.authorEmail, baseSha: project.baseSha });
   const preview = await createGitPreview({ ...project, ...git }, progress);
   const url = preview.url;
-  await checkPreview(url, index.posts);
+  await checkPreview(url, index.posts, snapshot);
   // Optional task-specific checks must complete before statistics or promotion.
   await verifyPreview(url);
+  await confirmProduction(project);
   // Registry initialization never resets existing cloud counts. Tokens are only service-to-service.
   progress("syncing", "同步文章登记与首次累计数字");
   const statsUrl = new URL(process.env.BLOG_STATS_URL);
@@ -128,8 +135,8 @@ export async function publishSite({ prepareOnly = false, destination, progress =
     if (!probe.ok || !(await probe.json()).posts?.[index.posts[0].id]) throw new Error("统计登记已同步，但预览统计检查失败；未切换正式站");
   }
   progress("promoting", "将已验证的预览切换为正式版本");
-  await promoteGitPreview(preview.id);
-  return { prepared: true, published: true, posts: index.posts.length, url: process.env.NEXT_PUBLIC_SITE_URL, previewUrl: url };
+  const deploymentId = await promoteGitPreview(preview.id, git.sha, project);
+  return { prepared: true, published: true, posts: index.posts.length, url: process.env.NEXT_PUBLIC_SITE_URL, previewUrl: url, sha: git.sha, deploymentId };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

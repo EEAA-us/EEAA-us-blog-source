@@ -154,7 +154,7 @@ function compressImage(file: File): Promise<File> {
   const outputType = ["image/png", "image/webp"].includes(file.type)
     ? file.type
     : "image/jpeg";
-  return new Promise((resolve, reject) => {
+  return new Promise(resolve => {
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();

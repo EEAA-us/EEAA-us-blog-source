@@ -13,6 +13,36 @@ export async function vercelRequest(path, init = {}) {
 }
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const projectPath = () => `/v9/projects/${encodeURIComponent(process.env.VERCEL_PROJECT_ID)}`;
+
+function commitOf(deployment) {
+  const sha = deployment?.meta?.githubCommitSha ?? deployment?.gitSource?.sha;
+  if (!/^[a-f0-9]{40}$/.test(sha || "") || (deployment.gitSource?.sha && deployment.gitSource.sha !== sha)) {
+    throw new Error("平台未返回一致的 Git 提交，请核对部署");
+  }
+  return sha;
+}
+
+async function matchesProduction({ baseId, baseSha }) {
+  const project = await vercelRequest(projectPath());
+  if (!project.targets) throw new Error("无法读取平台正式部署状态");
+  const live = project.targets.production;
+  // A new project may still have no production deployment.
+  if (!baseId) return !live && !baseSha;
+  return live?.id === baseId && live.readyState === "READY" && commitOf(live) === baseSha;
+}
+
+export async function confirmProduction(base) {
+  if (!await matchesProduction(base)) throw new Error("正式部署或提交已变化，已停止发布，请核对后重新准备");
+}
+
+function verifyBuild(deployment, id, sha, production) {
+  if (!id || deployment.id !== id || deployment.projectId !== process.env.VERCEL_PROJECT_ID ||
+      deployment.readyState !== "READY" || (deployment.target === "production") !== production ||
+      commitOf(deployment) !== sha) {
+    throw new Error("平台构建与本次发布提交不一致，未请求切换正式站");
+  }
+}
 
 export async function checkGitProject(repository) {
   const response = await fetch(`https://api.github.com/repos/${repository.owner}/${repository.name}`, {
@@ -30,13 +60,16 @@ export async function checkGitProject(repository) {
   if (!accountResponse.ok) throw new Error("无法确认GitHub发布账号");
   const account = await accountResponse.json();
   if (!account.login || !Number.isSafeInteger(account.id)) throw new Error("无效的GitHub账号结果");
-  const project = await vercelRequest(`/v9/projects/${encodeURIComponent(process.env.VERCEL_PROJECT_ID)}`);
+  const project = await vercelRequest(projectPath());
   if (project.link?.type !== "github" || String(project.link.repoId) !== String(repo.id)) throw new Error("Vercel项目尚未关联对应GitHub部署仓库");
   if (project.link.productionBranch?.startsWith("blog-publish-")) throw new Error("正式分支不能使用发布预览分支名称");
-  const production = project.targets?.production;
-  const baseSha = production?.meta?.githubCommitSha;
+  if (!project.targets) throw new Error("无法读取平台正式部署状态");
+  const production = project.targets.production;
+  if (production && (!production.id || production.readyState !== "READY")) {
+    throw new Error("当前正式部署尚未就绪");
+  }
   return { repoId: String(repo.id), projectName: project.name, authorName: account.login, authorEmail: `${account.id}+${account.login}@users.noreply.github.com`,
-    baseSha: /^[a-f0-9]{40}$/i.test(baseSha || "") ? baseSha : undefined };
+    baseId: production?.id, baseSha: production ? commitOf(production) : undefined };
 }
 
 export async function createGitPreview({ repoId, projectName, sha, branch }, progress = () => {}) {
@@ -48,6 +81,7 @@ export async function createGitPreview({ repoId, projectName, sha, branch }, pro
     }),
   });
   if (!deployment?.id) throw new Error("平台没有返回部署ID");
+  const id = deployment.id;
   const deadline = Date.now() + 30 * 60_000;
   while (deployment.readyState !== "READY") {
     if (["ERROR", "CANCELED"].includes(deployment.readyState)) throw new Error("云端预览构建失败，未请求切换正式站");
@@ -56,22 +90,23 @@ export async function createGitPreview({ repoId, projectName, sha, branch }, pro
     await pause(10_000);
     deployment = await vercelRequest(`/v13/deployments/${encodeURIComponent(deployment.id)}`);
   }
-  if (deployment.target === "production") throw new Error("预览意外成为正式部署，请检查项目分支配置");
+  verifyBuild(deployment, id, sha, false);
   if (!/^[a-zA-Z0-9-]+\.vercel\.app$/.test(deployment.url)) throw new Error("平台返回了无效预览地址");
   return { id: deployment.id, url: `https://${deployment.url}` };
 }
 
-export async function promoteGitPreview(id) {
+export async function promoteGitPreview(id, sha, base) {
   // Preview and production use different environment variables. Vercel requires
   // a production rebuild before promotion; keep the current domain until READY.
   const preview = await vercelRequest(`/v13/deployments/${encodeURIComponent(id)}`);
-  if (preview.readyState !== "READY") throw new Error("预览尚未就绪，未切换正式站");
+  verifyBuild(preview, id, sha, false);
   let production = await vercelRequest("/v13/deployments", {
     method: "POST", body: JSON.stringify({
       deploymentId: id, name: preview.name, target: "production", autoAssignCustomDomains: false,
     }),
   });
   if (!production?.id) throw new Error("平台没有返回正式构建ID，未请求切换正式站");
+  const productionId = production.id;
   const buildDeadline = Date.now() + 30 * 60_000;
   while (production.readyState !== "READY") {
     if (["ERROR", "CANCELED"].includes(production.readyState)) throw new Error("正式构建失败，未请求切换正式站");
@@ -79,12 +114,12 @@ export async function promoteGitPreview(id) {
     await pause(10_000);
     production = await vercelRequest(`/v13/deployments/${encodeURIComponent(production.id)}`);
   }
-  if (production.target !== "production") throw new Error("平台未生成正式部署，未请求切换正式站");
+  verifyBuild(production, productionId, sha, true);
+  await confirmProduction(base);
   await vercelRequest(`/v10/projects/${encodeURIComponent(process.env.VERCEL_PROJECT_ID)}/promote/${encodeURIComponent(production.id)}`, { method: "POST", body: "{}" });
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
-    const project = await vercelRequest(`/v9/projects/${encodeURIComponent(process.env.VERCEL_PROJECT_ID)}`);
-    if (project.targets?.production?.id === production.id) return production.id;
+    if (await matchesProduction({ baseId: productionId, baseSha: sha })) return productionId;
     await pause(3000);
   }
   throw new Error("已请求推广但未确认正式版本；请到Vercel核对，不要假定已回退");

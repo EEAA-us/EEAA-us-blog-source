@@ -52,7 +52,9 @@ test("deadline covers response body parsing after fetch returns headers", async 
   const withRequestDeadline = await loadWithRequestDeadline();
   const controller = new AbortController();
   let receivedHeaders = false;
-  const fetchMock = async (_url, _options) => {
+  const fetchMock = async (url, options) => {
+    assert.equal(url, "/weather");
+    assert.ok(options.signal instanceof AbortSignal);
     receivedHeaders = true;
     return { json: () => new Promise(() => {}) };
   };

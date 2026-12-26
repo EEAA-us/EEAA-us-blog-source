@@ -15,6 +15,23 @@ spec.loader.exec_module(exporter)
 
 
 class ExportReferenceTests(unittest.TestCase):
+    def test_local_asset_must_exist_in_the_actual_release(self):
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            root = Path(directory)
+            output = root / "stage"
+            (root / "public").mkdir()
+            (root / "public/avatar.png").write_bytes(b"development")
+            db.execute("CREATE TABLE site_config (id INTEGER PRIMARY KEY, key TEXT, value TEXT)")
+            db.execute("INSERT INTO site_config VALUES (1, 'avatarUrl', '/avatar.png')")
+            with patch.object(exporter, "ROOT", root):
+                with self.assertRaisesRegex(FileNotFoundError, "avatar.png"):
+                    exporter._export_snapshot(db, output)
+                (output / "public").mkdir(parents=True)
+                (root / "public/avatar.png").unlink()
+                (output / "public/avatar.png").write_bytes(b"deployed")
+                exporter._export_snapshot(db, output)
+            self.assertEqual((output / "public/avatar.png").read_bytes(), b"deployed")
+
     def test_article_image_headers_reserve_local_layout_without_changing_originals(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
@@ -32,6 +49,7 @@ class ExportReferenceTests(unittest.TestCase):
                 "/images/chart.png": {"width": 1200, "height": 800},
                 "/images/vector.svg": {"width": 640, "height": 360},
             })
+            self.assertEqual(list(dimensions), sorted(dimensions))
             self.assertEqual(hashlib.sha256(image_path.read_bytes()).hexdigest(), original_hash)
 
     def test_export_includes_optional_dimensions_only_in_published_article_details(self):

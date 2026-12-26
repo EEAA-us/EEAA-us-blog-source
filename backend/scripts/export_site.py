@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlparse
@@ -134,7 +135,7 @@ def article_image_dimensions(content: str, output: Path) -> dict:
     """Read only referenced local headers; never fetch remote images or change files."""
     public_root = (output / "public").resolve()
     dimensions = {}
-    for ref in embedded_local_references(content):
+    for ref in sorted(embedded_local_references(content)):
         parsed = urlparse(ref)
         if parsed.scheme or parsed.netloc or not parsed.path.startswith("/"):
             continue
@@ -170,13 +171,13 @@ def export(output: Path) -> None:
     source_path = database_path(configured_database())
     if not source_path.is_file():
         raise FileNotFoundError(f"Configured SQLite database not found: {source_path}")
-    source = sqlite3.connect(f"{source_path.as_uri()}?mode=ro", uri=True)
-    snapshot = sqlite3.connect(":memory:")
-    try:
-        source.backup(snapshot)
-    finally:
-        source.close()
+    with closing(sqlite3.connect(":memory:")) as snapshot:
+        with closing(sqlite3.connect(f"{source_path.as_uri()}?mode=ro", uri=True)) as source:
+            source.backup(snapshot)
+        _export_snapshot(snapshot, output)
 
+
+def _export_snapshot(snapshot: sqlite3.Connection, output: Path) -> None:
     posts_table = rows(snapshot, "post")
     categories_table = rows(snapshot, "category")
     tags_table = rows(snapshot, "tag")
@@ -315,14 +316,14 @@ def export(output: Path) -> None:
     refs.update(config_local_references(site_config))
 
     copy_uploads({ref for ref in refs if isinstance(ref, str) and ref.startswith("/uploads/")}, output)
+    public_root = (output / "public").resolve()
     for ref in refs:
         if not isinstance(ref, str):
             continue
         parsed = urlparse(ref)
         if parsed.scheme or parsed.netloc or not parsed.path.startswith("/") or parsed.path.startswith("/uploads/"):
             continue
-        asset = (ROOT / "public" / unquote(urlparse(ref).path).lstrip("/")).resolve()
-        public_root = (ROOT / "public").resolve()
+        asset = (public_root / unquote(parsed.path).lstrip("/")).resolve()
         if public_root not in asset.parents or not asset.is_file():
             raise FileNotFoundError(f"Referenced local public asset does not exist: {ref}")
 
@@ -351,7 +352,6 @@ def export(output: Path) -> None:
         json.dumps([{"id": p["id"], "slug": p["slug"]} for p in exported_posts], ensure_ascii=False),
         encoding="utf-8",
     )
-    snapshot.close()
 
 
 def main() -> int:

@@ -20,6 +20,7 @@ const { pagination, pageItems, showPagination, handlePageSizeChange } =
 const dialogVisible = ref(false);
 const dialogTitle = ref("新增分类");
 const formRef = ref();
+const saving = ref(false);
 const form = ref({
   id: 0,
   name: "",
@@ -88,10 +89,11 @@ function openDialog(title: string, row?: CategoryItem) {
 }
 
 async function handleSubmit() {
-  const valid = await formRef.value?.validate().catch(() => false);
-  if (!valid) return;
-
+  if (saving.value) return;
+  saving.value = true;
   try {
+    const valid = await formRef.value?.validate().catch(() => false);
+    if (!valid) return;
     if (form.value.id) {
       await updateCategory(form.value.id, {
         name: form.value.name,
@@ -113,6 +115,8 @@ async function handleSubmit() {
     onSearch();
   } catch (e: any) {
     message(e?.message ?? "操作失败", { type: "error" });
+  } finally {
+    saving.value = false;
   }
 }
 
@@ -133,7 +137,7 @@ onMounted(() => onSearch());
   <div class="p-4">
     <el-card shadow="never">
       <template #header>
-        <div class="flex justify-between items-center">
+        <div class="flex-bc">
           <span class="font-medium">分类管理</span>
           <el-button
             type="primary"
@@ -185,10 +189,19 @@ onMounted(() => onSearch());
     <el-dialog
       v-model="dialogVisible"
       :title="dialogTitle"
+      :show-close="!saving"
+      :close-on-click-modal="!saving"
+      :close-on-press-escape="!saving"
       width="500px"
       destroy-on-close
     >
-      <el-form ref="formRef" :model="form" :rules="rules" label-width="90px">
+      <el-form
+        ref="formRef"
+        :disabled="saving"
+        :model="form"
+        :rules="rules"
+        label-width="90px"
+      >
         <el-form-item label="分类名称" prop="name">
           <el-input v-model="form.name" placeholder="请输入分类名称" />
         </el-form-item>
@@ -207,8 +220,12 @@ onMounted(() => onSearch());
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleSubmit">确定</el-button>
+        <el-button :disabled="saving" @click="dialogVisible = false"
+          >取消</el-button
+        >
+        <el-button type="primary" :loading="saving" @click="handleSubmit"
+          >确定</el-button
+        >
       </template>
     </el-dialog>
   </div>

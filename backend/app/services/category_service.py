@@ -1,4 +1,5 @@
 from datetime import datetime
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select, func
 from fastapi import HTTPException
 
@@ -22,14 +23,29 @@ def get_category_by_id(session: Session, cat_id: int) -> Category:
     return cat
 
 
+def _save_category(session: Session, cat: Category) -> Category:
+    # A concurrent writer can claim either unique key after the preflight check.
+    name, slug, cat_id = cat.name, cat.slug, cat.id
+    session.add(cat)
+    try:
+        session.commit()
+    except IntegrityError as error:
+        session.rollback()
+        conflict = select(Category).where((Category.name == name) | (Category.slug == slug))
+        if cat_id is not None:
+            conflict = conflict.where(Category.id != cat_id)
+        if session.exec(conflict).first():
+            raise HTTPException(409, "分类名称或 URL 别名已存在") from error
+        raise
+    session.refresh(cat)
+    return cat
+
+
 def create_category(session: Session, data: CategoryCreate) -> Category:
     if session.exec(select(Category).where((Category.name == data.name) | (Category.slug == data.slug))).first():
         raise HTTPException(409, "分类名称或 URL 别名已存在")
     cat = Category(**data.model_dump())
-    session.add(cat)
-    session.commit()
-    session.refresh(cat)
-    return cat
+    return _save_category(session, cat)
 
 
 def update_category(session: Session, cat_id: int, data: CategoryUpdate) -> Category:
@@ -43,10 +59,7 @@ def update_category(session: Session, cat_id: int, data: CategoryUpdate) -> Cate
     for k, v in data.model_dump(exclude_unset=True).items():
         setattr(cat, k, v)
     cat.updated_at = datetime.now()
-    session.add(cat)
-    session.commit()
-    session.refresh(cat)
-    return cat
+    return _save_category(session, cat)
 
 
 def delete_category(session: Session, cat_id: int):

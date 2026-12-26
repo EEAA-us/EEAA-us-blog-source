@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
+import { ref, onMounted, computed } from "vue";
 import { message } from "@/utils/message";
 import {
   getAlbums,
@@ -75,12 +75,18 @@ const columns: TableColumnList = [
   { label: "操作", fixed: "right", width: 250, slot: "operation" }
 ];
 
+let albumRequest = 0;
 async function onSearch() {
+  const request = ++albumRequest;
   loading.value = true;
   try {
-    dataList.value = await getAlbums();
+    const albums = await getAlbums();
+    if (request === albumRequest) dataList.value = albums;
+  } catch {
+    if (request === albumRequest)
+      message("相册加载失败，请刷新重试", { type: "error" });
   } finally {
-    loading.value = false;
+    if (request === albumRequest) loading.value = false;
   }
 }
 
@@ -150,7 +156,10 @@ const {
   handlePageSizeChange: handlePhotoPageSizeChange
 } = useLocalPagination(photos);
 const photosLoading = ref(false);
-const uploading = ref(false);
+const pendingUploads = ref<Record<number, number>>({});
+const uploading = computed(
+  () => !!currentAlbum.value && pendingUploads.value[currentAlbum.value.id] > 0
+);
 let photoRequest = 0;
 
 async function openPhotos(row: AlbumItem) {
@@ -235,7 +244,8 @@ async function handleUpload(uploadFile: any) {
   if (!file || !currentAlbum.value) return;
   const albumId = currentAlbum.value.id;
 
-  uploading.value = true;
+  const pending = pendingUploads.value;
+  pending[albumId] = (pending[albumId] ?? 0) + 1;
   try {
     const compressed = await compressImage(file);
     const res = await uploadImage(compressed);
@@ -246,14 +256,15 @@ async function handleUpload(uploadFile: any) {
       caption: file.name?.replace(/\.[^.]+$/, "") || ""
     });
     message("上传成功", { type: "success" });
-    if (drawerVisible.value && currentAlbum.value?.id === albumId) {
-      await loadPhotos(albumId);
-    }
-    onSearch();
   } catch (e: any) {
     message(e?.message ?? "上传失败", { type: "error" });
   } finally {
-    uploading.value = false;
+    if (--pending[albumId] === 0) {
+      delete pending[albumId];
+      // Refresh once even when only part of the batch succeeded.
+      const active = drawerVisible.value && currentAlbum.value?.id === albumId;
+      await Promise.all([onSearch(), active && loadPhotos(albumId)]);
+    }
   }
 }
 
@@ -278,7 +289,7 @@ onMounted(() => onSearch());
     <!-- 相册列表 -->
     <el-card shadow="never">
       <template #header>
-        <div class="flex justify-between items-center">
+        <div class="flex-bc">
           <span class="font-medium">我的相册</span>
           <el-button
             type="primary"
@@ -313,7 +324,7 @@ onMounted(() => onSearch());
             :src="row.cover"
             :preview-src-list="[row.cover]"
             fit="cover"
-            class="w-12 h-12 rounded"
+            class="size-12 rounded"
           />
           <span v-else class="text-gray-400 text-xs">无</span>
         </template>
@@ -461,7 +472,7 @@ onMounted(() => onSearch());
         accept="image/*"
         class="mb-4"
       >
-        <div class="flex flex-col items-center justify-center py-4">
+        <div class="flex-c flex-col py-4">
           <el-icon v-if="!uploading" class="text-3xl text-gray-400 mb-2">
             <svg viewBox="0 0 24 24" fill="currentColor">
               <path d="M9 16h6v-6h4l-7-7-7 7h4v6zm-4 2h14v2H5v-2z" />
@@ -501,7 +512,7 @@ onMounted(() => onSearch());
               :preview-src-list="[photo.url]"
             />
             <div
-              class="absolute bottom-0 left-0 right-0 bg-black/50 text-white text-xs px-2 py-1.5 flex justify-between items-center opacity-0 group-hover:opacity-100 transition-opacity"
+              class="absolute bottom-0 inset-x-0 bg-black/50 text-white text-xs px-2 py-1.5 flex-bc opacity-0 group-hover:opacity-100 transition-opacity"
             >
               <span class="truncate flex-1 mr-2">
                 {{ photo.caption || "无标题" }}

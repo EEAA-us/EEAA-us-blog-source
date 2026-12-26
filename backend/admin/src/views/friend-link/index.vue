@@ -172,7 +172,7 @@ async function handleToggleApproved(row: FriendLinkItem) {
 const uploading = ref(false);
 
 function compressImage(file: File): Promise<File> {
-  return new Promise((resolve, reject) => {
+  return new Promise(resolve => {
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();

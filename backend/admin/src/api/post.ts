@@ -54,10 +54,12 @@ export const createPost = (data: {
   description?: string;
   content?: string;
   cover?: string;
-  category_id?: number;
+  category_id?: number | null;
   tags?: string[];
   status?: string;
   is_pinned?: boolean;
+  word_count?: number;
+  reading_time?: number;
 }) => {
   return http.request<PostItem>("post", "/api/posts", { data });
 };
@@ -71,10 +73,12 @@ export const updatePost = (
     description?: string;
     content?: string;
     cover?: string;
-    category_id?: number;
+    category_id?: number | null;
     tags?: string[];
     status?: string;
     is_pinned?: boolean;
+    word_count?: number;
+    reading_time?: number;
   }
 ) => {
   return http.request<PostItem>("put", `/api/posts/${postId}`, { data });

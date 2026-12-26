@@ -261,11 +261,11 @@ def update_post(session: Session, post_id: int, data: PostUpdate) -> dict:
     for k, v in update_data.items():
         setattr(post, k, v)
 
-    if post.content:
+    if "content" in update_data:
         if "word_count" not in update_data:
-            post.word_count = len(post.content)
+            post.word_count = len(post.content or "")
         if "reading_time" not in update_data:
-            post.reading_time = max(1, post.word_count // 300)
+            post.reading_time = max(1, post.word_count // 300) if post.content else 0
 
     if post.status == "published" and not post.published_at:
         post.published_at = datetime.now()

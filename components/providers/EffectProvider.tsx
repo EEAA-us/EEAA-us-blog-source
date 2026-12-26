@@ -53,6 +53,14 @@ const EffectContext = createContext<EffectContextType>({
   getEffectsRevision: () => 0,
 });
 
+function saveEffect(key: string, value: string | boolean) {
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {
+    // Keep the in-memory preference when browser storage is unavailable.
+  }
+}
+
 export function EffectProvider({ children }: { children: ReactNode }) {
   const defaults = useRef({ ...defaultBlogEffects });
   const changedDuringLoad = useRef(false);
@@ -139,7 +147,7 @@ export function EffectProvider({ children }: { children: ReactNode }) {
     changedDuringLoad.current = true;
     revision.current += 1;
     setClickEffect((prev) => {
-      localStorage.setItem("clickEffect", String(!prev));
+      saveEffect("clickEffect", !prev);
       return !prev;
     });
   };
@@ -148,7 +156,7 @@ export function EffectProvider({ children }: { children: ReactNode }) {
     changedDuringLoad.current = true;
     revision.current += 1;
     setMouseTrail((prev) => {
-      localStorage.setItem("mouseTrail", String(!prev));
+      saveEffect("mouseTrail", !prev);
       return !prev;
     });
   };
@@ -157,15 +165,15 @@ export function EffectProvider({ children }: { children: ReactNode }) {
     changedDuringLoad.current = true;
     revision.current += 1;
     setFallingEffectState(effect);
-    localStorage.setItem("fallingEffect", effect);
-    localStorage.setItem("seasonalEffect", String(effect !== "none"));
+    saveEffect("fallingEffect", effect);
+    saveEffect("seasonalEffect", effect !== "none");
   };
 
   const toggleSparkleEffect = () => {
     changedDuringLoad.current = true;
     revision.current += 1;
     setSparkleEffect((prev) => {
-      localStorage.setItem("sparkleEffect", String(!prev));
+      saveEffect("sparkleEffect", !prev);
       return !prev;
     });
   };
@@ -177,18 +185,11 @@ export function EffectProvider({ children }: { children: ReactNode }) {
     setMouseTrail(effects.mouseTrail);
     setFallingEffectState(effects.fallingEffect);
     setSparkleEffect(effects.sparkleEffect);
-    try {
-      localStorage.setItem("clickEffect", String(effects.clickEffect));
-      localStorage.setItem("mouseTrail", String(effects.mouseTrail));
-      localStorage.setItem("fallingEffect", effects.fallingEffect);
-      localStorage.setItem(
-        "seasonalEffect",
-        String(effects.fallingEffect !== "none"),
-      );
-      localStorage.setItem("sparkleEffect", String(effects.sparkleEffect));
-    } catch {
-      /* The reset remains active for this session when storage is unavailable. */
-    }
+    saveEffect("clickEffect", effects.clickEffect);
+    saveEffect("mouseTrail", effects.mouseTrail);
+    saveEffect("fallingEffect", effects.fallingEffect);
+    saveEffect("seasonalEffect", effects.fallingEffect !== "none");
+    saveEffect("sparkleEffect", effects.sparkleEffect);
   };
 
   const resetEffects = (value = defaults.current) => applyEffects(value);

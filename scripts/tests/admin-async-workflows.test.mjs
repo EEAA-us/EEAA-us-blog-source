@@ -48,7 +48,8 @@ async function component(path, imports, names, globals = {}) {
     ...globals,
     exports: {}, defineOptions() {},
     require(name) {
-      if (name === "vue") return { ref: value => ({ value }), computed: read => ({ get value() { return read(); } }), onMounted: fn => mounted.push(fn) };
+      if (name === "axios") return { isAxiosError: () => false };
+      if (name === "vue") return { reactive: value => value, shallowRef: value => ({ value }), ref: value => ({ value }), computed: read => ({ get value() { return read(); } }), onMounted: fn => mounted.push(fn) };
       if (name === "@/utils/message") return { message() {} };
       if (name === "@/components/ReIcon/src/hooks") return { useRenderIcon() {} };
       if (name === "@/lib/blog-media") return { blogPhotoAlbums: [], curatedBlogBookmarks: [], getBlogMediaUrl: url => url };
@@ -114,13 +115,16 @@ test("project save keeps selections made while the previous snapshot is saving",
 test("failed category loading prevents an article save from clearing its category", async () => {
   let writes = 0;
   const page = await component("backend/admin/src/views/post/edit.vue", {
-    "vue-router": { useRouter: () => ({ push() {} }), useRoute: () => ({ params: { id: "1" } }) },
+    "./usePostDraft": { usePostDraft: () => ({ pending: { value: null } }) },
+    "vue-router": { useRouter: () => ({ options: { history: {state: {back: null}} }, push() {} }), useRoute: () => ({ params: { id: "1" } }) },
     "@/api/post": { getPostById: async () => ({ title: "existing", slug: "existing", category: "learning" }), updatePost: async () => { writes++; } },
     "@/api/category": { getCategories: async () => { throw new Error("offline"); } },
     "@/api/tag": { getTags: async () => [] }, "@/api/album": {},
     "@/views/markdown/components/Vditor.vue": {}
-  }, ["handleSave", "loadError"]);
+  }, ["handleSave", "loadError", "contentEditor"]);
   await page.mounted[0]();
+  // Exercise the load-error guard independently of editor readiness.
+  page.contentEditor.value = { getValue: () => "existing" };
   await page.handleSave();
   assert.ok(page.loadError.value);
   assert.equal(writes, 0);
@@ -221,4 +225,93 @@ test("media visibility changes made during saving remain in the draft", async ()
   request.resolve({ categories: categories.value, items: [{ id: "test", order: 0, enabled: true }] });
   await pending;
   assert.equal(items.value[0].enabled, false);
+});
+
+test("post save reads the current editor even before delayed input, including explicit clears", async () => {
+  for (const markdown of ["末段🌸\n![插图](/uploads/new.png)\n", "", "\n"]) {
+    let original;
+    let payload;
+    let value = "old\n";
+    const page = await component("backend/admin/src/views/post/edit.vue", {
+      "./usePostDraft": { usePostDraft: () => ({
+        pending: { value: null }, begin: data => { original = data; }, original: () => original, saved() {}
+      }) },
+      "vue-router": { useRouter: () => ({ options: { history: {state: {back: null}} }, push() {} }), useRoute: () => ({ params: { id: "1" } }) },
+      "@/api/post": {
+        getPostById: async () => ({ title: "existing", slug: "existing", content: "old", word_count: 3, reading_time: 7 }),
+        updatePost: async (_, data) => { payload = data; }
+      },
+      "@/api/category": { getCategories: async () => [] },
+      "@/api/tag": { getTags: async () => [] }, "@/api/album": {}
+    }, ["handleSave", "handleEditorReady"]);
+    await page.mounted[0]();
+    await page.handleSave();
+    assert.equal(payload, undefined);
+    page.handleEditorReady({ getValue: () => value });
+    value = markdown;
+    await page.handleSave();
+    assert.equal(payload.content, markdown === "\n" ? "" : markdown);
+    assert.equal("word_count" in payload, false);
+    assert.equal(payload.reading_time, 7);
+  }
+});
+
+test("a stale article search cannot replace a newer page or total", async () => {
+  const slow = deferred();
+  const page = await component("backend/admin/src/views/post/index.vue", {
+    "vue-router": { useRouter: () => ({}), useRoute: () => ({ query: { status: "draft" } }) },
+    "@vueuse/core": { useWindowSize: () => ({ width: {value: 1280} }) },
+    "@/api/post": {
+      getPosts: ({page}) => page === 1 ? slow.promise : [{id: 2}],
+      getPostCount: ({status}) => ({count: status === "draft" ? 12 : 34})
+    }
+  }, ["onSearch", "pagination", "statusFilter", "dataList", "loading"]);
+  const first = page.onSearch();
+  page.pagination.currentPage = 2;
+  page.statusFilter.value = "published";
+  await page.onSearch();
+  assert.equal(page.loading.value, false);
+  slow.resolve([{id: 1}]);
+  await first;
+  assert.equal(page.dataList.value[0].id, 2);
+  assert.equal(page.pagination.total, 34);
+});
+
+test("a partially failed album batch waits for the last upload and refreshes once", async () => {
+  const slow = deferred();
+  let refreshes = 0;
+  const page = await component("backend/admin/src/views/album/index.vue", {
+    "@/api/album": {
+      uploadImage: async file => { if (file.name === "bad") throw Error("offline"); return slow.promise; },
+      createPhoto: async () => {},
+      getAlbums: async () => { refreshes++; return []; }
+    }
+  }, ["handleUpload", "currentAlbum", "uploading"]);
+  page.currentAlbum.value = { id: 7 };
+  const last = page.handleUpload({type: "image/gif", name: "good"});
+  await page.handleUpload({type: "image/gif", name: "bad"});
+  assert.equal(page.uploading.value, true);
+  assert.equal(refreshes, 0);
+  slow.resolve({url: "/uploads/good.gif"});
+  await last;
+  assert.equal(page.uploading.value, false);
+  assert.equal(refreshes, 1);
+});
+
+test("a category double click is serialized before form validation", async () => {
+  const validation = deferred();
+  let writes = 0;
+  const page = await component("backend/admin/src/views/category/index.vue", {
+    "@/api/category": {
+      createCategory: async () => { writes++; },
+      getCategories: async () => []
+    }
+  }, ["handleSubmit", "formRef", "saving"]);
+  page.formRef.value = { validate: () => validation.promise };
+  const pending = [page.handleSubmit(), page.handleSubmit()];
+  assert.equal(page.saving.value, true);
+  validation.resolve(true);
+  await Promise.all(pending);
+  assert.equal(writes, 1);
+  assert.equal(page.saving.value, false);
 });

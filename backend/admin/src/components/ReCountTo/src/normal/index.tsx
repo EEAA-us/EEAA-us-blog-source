@@ -4,6 +4,7 @@ import {
   computed,
   reactive,
   onMounted,
+  onBeforeUnmount,
   defineComponent
 } from "vue";
 import { countToProps } from "./props";
@@ -18,26 +19,16 @@ export default defineComponent({
       localStartVal: number;
       printVal: number | null;
       displayValue: string;
-      paused: boolean;
       localDuration: number | null;
       startTime: number | null;
-      timestamp: number | null;
-      rAF: any;
-      remaining: number | null;
-      color: string;
-      fontSize: string;
+      rAF: number | null;
     }>({
       localStartVal: props.startVal,
       displayValue: formatNumber(props.startVal),
       printVal: null,
-      paused: false,
       localDuration: props.duration,
       startTime: null,
-      timestamp: null,
-      remaining: null,
-      rAF: null,
-      color: null,
-      fontSize: "16px"
+      rAF: null
     });
 
     const getCountDown = computed(() => {
@@ -50,52 +41,27 @@ export default defineComponent({
       }
     });
 
+    function stop() {
+      if (state.rAF !== null) {
+        cancelAnimationFrame(state.rAF);
+        state.rAF = null;
+      }
+    }
+    onBeforeUnmount(stop);
+
     function start() {
-      const { startVal, duration, color, fontSize } = props;
+      stop();
+      const { startVal, duration } = props;
       state.localStartVal = startVal;
       state.startTime = null;
       state.localDuration = duration;
-      state.paused = false;
-      state.color = color;
-      state.fontSize = fontSize;
       state.rAF = requestAnimationFrame(count);
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    function pauseResume() {
-      if (state.paused) {
-        resume();
-        state.paused = false;
-      } else {
-        pause();
-        state.paused = true;
-      }
-    }
-
-    function pause() {
-      cancelAnimationFrame(state.rAF);
-    }
-
-    function resume() {
-      state.startTime = null;
-      state.localDuration = +(state.remaining as number);
-      state.localStartVal = +(state.printVal as number);
-      requestAnimationFrame(count);
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    function reset() {
-      state.startTime = null;
-      cancelAnimationFrame(state.rAF);
-      state.displayValue = formatNumber(props.startVal);
     }
 
     function count(timestamp: number) {
       const { useEasing, easingFn, endVal } = props;
       if (!state.startTime) state.startTime = timestamp;
-      state.timestamp = timestamp;
       const progress = timestamp - state.startTime;
-      state.remaining = (state.localDuration as number) - progress;
       if (useEasing) {
         if (unref(getCountDown)) {
           state.printVal =
@@ -136,6 +102,7 @@ export default defineComponent({
       if (progress < (state.localDuration as number)) {
         state.rAF = requestAnimationFrame(count);
       } else {
+        state.rAF = null;
         emit("callback");
       }
     }
